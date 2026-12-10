@@ -1,0 +1,134 @@
+# Seal build for golang.org/x/net. Upstream has no GitHub Actions CI (it is
+# tested on the Go project's own builders), so this workflow is authored from
+# scratch: it builds every package, runs the full `go test ./...` suite on
+# Linux, macOS and Windows, and packs the module zip on the Linux leg.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated test names to run instead of the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build-test:
+    name: build-test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Go environment
+        run: go version && go env GOOS GOARCH
+
+      # The module zip is produced first, from the clean checkout, with Go's own
+      # golang.org/x/mod/zip.CreateFromDir. This seal workflow file is removed
+      # from the copy that gets zipped: the published module ships no .github/.
+      - name: Pack module zip
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          MODSRC="$RUNNER_TEMP/modsrc"
+          HELPER="$RUNNER_TEMP/zipper"
+          mkdir -p "$MODSRC" "$HELPER" build_output
+          cp -a . "$MODSRC"/
+          rm -rf "$MODSRC/.git" "$MODSRC/build_output"
+          rm -f "$MODSRC/.github/workflows/seal-build.yml"
+          cat > "$HELPER/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	if len(os.Args) != 5 {
+          		log.Fatal("usage: zipper <module-path> <version> <source-dir> <output-zip>")
+          	}
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          (cd "$HELPER" && go mod init example.com/zipper && go get golang.org/x/mod@v0.22.0 && go build -o zipper .)
+          "$HELPER/zipper" golang.org/x/net v0.59.0 "$MODSRC" "$PWD/build_output/v0.59.0.zip"
+          unzip -l build_output/v0.59.0.zip | tail -n 1
+
+      - name: Build
+        run: go build ./...
+
+      - name: Test
+        run: |
+          set -euo pipefail
+          LOG="$RUNNER_TEMP/gotest.log"
+          JSON="$RUNNER_TEMP/gotest.json"
+          SEL="${{ inputs.test-filter }}"
+          # -json attributes every output line to its own test, so a skip
+          # reason logged by a parallel subtest is not lost in interleaving.
+          rc=0
+          if [ -n "$SEL" ]; then
+            go test -json -run "^($(echo "$SEL" | tr ' ' '|'))$" ./... > "$JSON" || rc=$?
+          else
+            go test -json ./... > "$JSON" || rc=$?
+          fi
+          # Human-readable (go test -v equivalent) transcript of the run.
+          jq -j 'select(.Action=="output") | .Output' "$JSON" | tr -d '\r' > "$LOG"
+          cat "$LOG"
+          if [ -n "$SEL" ]; then
+            for t in $SEL; do grep -qE "^=== RUN[[:space:]]+${t}(/|$)" "$LOG" || { echo "selected test $t did not run"; exit 1; }; done
+          fi
+          cat > "$RUNNER_TEMP/skips.jq" <<'EOF'
+          reduce (.[] | select(.Test != null)) as $e ({};
+            ($e.Package + " " + $e.Test) as $k
+            | if $e.Action == "output" and ($e.Output | test("^\\s+[^ ]+\\.go:[0-9]+: "))
+              then .[$k].reason = ($e.Output | sub("^\\s+[^ ]+\\.go:[0-9]+: "; "") | sub("\\s+$"; ""))
+              elif $e.Action == "skip" then .[$k].skip = true
+              else . end)
+          | to_entries | map(select(.value.skip))
+          | group_by(.value.reason // "(no message)")[]
+          | (.[0].value.reason // "(no message)") as $r
+          | (map(.key | split(" ") | "\(.[0] | sub("^golang.org/x/net/"; "")).\(.[1])")) as $n
+          | "SKIP (\($n | length)) \($r) :: \(if ($n | length) > 6 then ($n[0:6] | join(" ")) + " ... (+\(($n | length) - 6) more)" else ($n | join(" ")) end)"
+          EOF
+          echo "================ TEST REPORT (${{ runner.os }}) ================"
+          echo "Skipped tests (package.Test), grouped by skip reason:"
+          jq -rs -f "$RUNNER_TEMP/skips.jq" "$JSON" | tr -d '\r'
+          # count lines matching a regex (awk prints 0 on no match, unlike grep -c's exit 1)
+          cnt() { awk -v p="$1" '$0 ~ p { n++ } END { print n + 0 }' "$LOG"; }
+          echo "Packages: $(cnt '^ok[ \t]') ok, $(cnt '^FAIL[ \t]') failed, $(cnt '^[?][ \t]') without test files"
+          echo "TEST SUMMARY (${{ runner.os }}): $(cnt '^--- PASS') top-level tests passed, $(cnt '^--- FAIL') failed, $(cnt '^--- SKIP') skipped; including subtests: $(cnt '^[ \t]*--- PASS') passed, $(cnt '^[ \t]*--- FAIL') failed, $(cnt '^[ \t]*--- SKIP') skipped"
+          exit "$rc"
+
+      - name: Upload module zip
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: golang.org-x-net-v0.59.0
+          path: build_output/v0.59.0.zip
+          if-no-files-found: error
